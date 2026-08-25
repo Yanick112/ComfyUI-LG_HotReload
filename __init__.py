@@ -245,6 +245,12 @@ class DebouncedHotReloader(FileSystemEventHandler):
         # 添加最后成功重载时间记录
         self.__last_successful_reload: defaultdict[float] = defaultdict(float)
         self.__successful_reload_cooldown = 5.0  # 成功重载后的冷却时间（秒）
+        # 心跳自检用：记录任何文件事件（含被过滤的）的到达时间
+        self.last_any_event_ts: float = 0.0
+
+    def on_any_event(self, event):
+        # watchdog 在具体 handler 之前调用；只记时间戳，不做任何过滤逻辑
+        self.last_any_event_ts = time.time()
     def __reload(self, module_name: str) -> web.Response:
         with self.__lock:
             try:
@@ -544,26 +550,62 @@ class DebouncedHotReloader(FileSystemEventHandler):
 
 
             self.__last_successful_reload[module_name] = time.time()
-            print(f'\033[92m[LG_HotReload] Successfully reloaded module: {module_name}\033[0m')
+            logging.info(f'[LG_HotReload] Successfully reloaded module: {module_name}')
             
         except requests.RequestException as e:
-            print(f'\033[91m[LG_HotReload] Reload failed: {e}\033[0m')
+            logging.error(f'[LG_HotReload] Reload failed: {e}')
         except Exception as e:
-            print(f'\033[91m[LG_HotReload] Error occurred: {e}\033[0m')
+            logging.error(f'[LG_HotReload] Error occurred: {e}')
             traceback.print_exc()
 class HotReloaderService:
-    
+
     def __init__(self, delay: float = 1.0):
 
         self.__observer: Observer = None
         self.__reloader: DebouncedHotReloader = DebouncedHotReloader(delay)
+        self.__heartbeat_stop = threading.Event()
     def start(self):
-        
+
+        self.__start_observer()
+        threading.Thread(
+            target=self.__heartbeat_loop, name="HotReload.WatchdogHeartbeat", daemon=True
+        ).start()
+    def __start_observer(self):
         self.__observer = Observer()
         self.__observer.schedule(self.__reloader, CUSTOM_NODE_ROOT[0], recursive=True)
         self.__observer.start()
+        logging.info(f"[LG_HotReload] watcher armed on {CUSTOM_NODE_ROOT[0]}")
+    def __heartbeat_loop(self):
+        # 观察者偶发整场收不到事件（原因未定位、按启动随机）。自检：定期在被监听树里
+        # 写一个哨兵文件，几秒内 on_any_event 没记录到事件就认定观察者失灵并重建。
+        # 哨兵放在本插件目录（EXCLUDE_MODULES 含本插件）且扩展名不在重载白名单里，
+        # 只会产生事件、绝不会触发任何重载。
+        hb_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".watchdog-heartbeat")
+        while not self.__heartbeat_stop.wait(60):
+            try:
+                sent_at = time.time()
+                with open(hb_path, "w") as f:
+                    f.write(str(sent_at))
+                deadline = sent_at + 10
+                while time.time() < deadline:
+                    if self.__reloader.last_any_event_ts >= sent_at:
+                        break
+                    time.sleep(1)
+                else:
+                    logging.warning(
+                        "[LG_HotReload] watcher heartbeat missed — restarting observer"
+                    )
+                    try:
+                        self.__observer.stop()
+                        self.__observer.join(5)
+                    except Exception:
+                        pass
+                    self.__start_observer()
+            except Exception as e:
+                logging.warning(f"[LG_HotReload] heartbeat check failed: {e}")
     def stop(self):
-        
+
+        self.__heartbeat_stop.set()
         if self.__observer:
             self.__observer.stop()
             self.__observer.join()
